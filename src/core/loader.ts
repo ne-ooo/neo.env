@@ -81,9 +81,10 @@ function processContent(content: string, options: LoadOptions): LoadResult {
 
   if (options.expand) {
     const effectiveParsed: Record<string, string> = {}
-    for (const [key, value] of Object.entries(result.parsed)) {
+    for (const key in result.parsed) {
+      if (!Object.hasOwn(result.parsed, key)) continue
       if (override || !Object.hasOwn(targetEnv, key)) {
-        setOwn(effectiveParsed, key, value)
+        setOwn(effectiveParsed, key, result.parsed[key]!)
       }
     }
 
@@ -105,8 +106,9 @@ function processContent(content: string, options: LoadOptions): LoadResult {
     finalParsed = expand(result.parsed, expandOptions)
   }
 
-  for (const [key, value] of Object.entries(finalParsed)) {
-    if (override || !Object.hasOwn(targetEnv, key)) setOwn(targetEnv, key, value)
+  for (const key in finalParsed) {
+    if (!Object.hasOwn(finalParsed, key)) continue
+    if (override || !Object.hasOwn(targetEnv, key)) setOwn(targetEnv, key, finalParsed[key]!)
   }
 
   return { parsed: finalParsed, errors: result.errors }

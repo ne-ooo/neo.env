@@ -7,6 +7,7 @@ import type {
 import { setOwn } from './record.js'
 
 const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 /**
  * Validate and coerce environment variables against a schema
@@ -106,17 +107,23 @@ export function validate<const TSchema extends Schema>(
         }
 
         case 'boolean': {
-          const lower = rawValue.toLowerCase()
-          if (lower === 'true' || lower === '1') {
+          if (rawValue === 'true' || rawValue === '1') {
             finalValue = true
-          } else if (lower === 'false' || lower === '0') {
+          } else if (rawValue === 'false' || rawValue === '0') {
             finalValue = false
           } else {
-            errors.push({
-              key,
-              message: `"${key}" must be a boolean (true/false, 1/0)`,
-            })
-            continue
+            const lower = rawValue.toLowerCase()
+            if (lower === 'true') {
+              finalValue = true
+            } else if (lower === 'false') {
+              finalValue = false
+            } else {
+              errors.push({
+                key,
+                message: `"${key}" must be a boolean (true/false, 1/0)`,
+              })
+              continue
+            }
           }
           break
         }
@@ -136,7 +143,7 @@ export function validate<const TSchema extends Schema>(
         }
 
         case 'email': {
-          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawValue)) {
+          if (!EMAIL_PATTERN.test(rawValue)) {
             errors.push({
               key,
               message: `"${key}" must be a valid email`,

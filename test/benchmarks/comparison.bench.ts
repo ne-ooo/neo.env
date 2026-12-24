@@ -107,6 +107,12 @@ API_URL=http://\${HOST}:\${PORT}/api
     const staticVariables = Object.fromEntries(
       Array.from({ length: 1_000 }, (_, index) => [`STATIC_${index}`, `value-${index}`])
     )
+    const parsed100Variables = parseNeo(
+      Array.from({ length: 100 }, (_, index) => `PARSED_${index}=value-${index}`).join('\n')
+    )
+    const parsed1000Variables = parseNeo(
+      Array.from({ length: 1_000 }, (_, index) => `PARSED_${index}=value-${index}`).join('\n')
+    )
     const unrelatedEnvironment = Object.fromEntries(
       Array.from({ length: 10_000 }, (_, index) => [
         `UNRELATED_${index}`,
@@ -129,6 +135,14 @@ API_URL=http://\${HOST}:\${PORT}/api
 
     bench('neo.env - 1,000 static values', () => {
       expandNeo(staticVariables, { processEnv: emptyEnvironment })
+    })
+
+    bench('neo.env - expand parsed (100 entries)', () => {
+      expandNeo(parsed100Variables, { processEnv: emptyEnvironment })
+    })
+
+    bench('neo.env - expand parsed (1,000 entries)', () => {
+      expandNeo(parsed1000Variables, { processEnv: emptyEnvironment })
     })
 
     bench('neo.env - 10,000 unrelated environment values', () => {

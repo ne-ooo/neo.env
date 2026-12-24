@@ -1,11 +1,11 @@
 import type { ExpandOptions, ExpansionErrorCode } from '../types.js'
-import { setOwn } from './record.js'
 
 const DEFAULT_MAX_DEPTH = 64
 const MAX_ALLOWED_DEPTH = 256
 const DEFAULT_MAX_OUTPUT_LENGTH = 1024 * 1024
 const DEFAULT_MAX_TOTAL_OUTPUT_LENGTH = 16 * 1024 * 1024
 const DEFAULT_MAX_EXPANSION_WORK_LENGTH = 16 * 1024 * 1024
+const EMPTY_EXPAND_OPTIONS: ExpandOptions = Object.freeze({})
 
 interface ExpansionToken {
   end: number
@@ -25,6 +25,266 @@ export class ExpansionError extends Error {
   }
 }
 
+class ExpansionEngine {
+  private readonly lookupParsed: Record<string, string>
+  private readonly processEnv: NodeJS.ProcessEnv
+  private readonly recursive: boolean
+  private readonly maxDepth: number
+  private readonly maxOutputLength: number
+  private readonly maxTotalOutputLength: number
+  private readonly maxExpansionWorkLength: number
+
+  private memo: Map<string, string> | undefined
+  private lastMemoId: string | undefined
+  private activeIds: Set<string> | undefined
+  private activeStack: Array<{ id: string; label: string }> | undefined
+  private expansionWorkLength = 0
+  private memoizedLength = 0
+
+  constructor(
+    lookupParsed: Record<string, string>,
+    processEnv: NodeJS.ProcessEnv,
+    recursive: boolean,
+    maxDepth: number,
+    maxOutputLength: number,
+    maxTotalOutputLength: number,
+    maxExpansionWorkLength: number
+  ) {
+    this.lookupParsed = lookupParsed
+    this.processEnv = processEnv
+    this.recursive = recursive
+    this.maxDepth = maxDepth
+    this.maxOutputLength = maxOutputLength
+    this.maxTotalOutputLength = maxTotalOutputLength
+    this.maxExpansionWorkLength = maxExpansionWorkLength
+  }
+
+  private checkOutputLength(nextLength: number, variable?: string): number {
+    if (nextLength > this.maxOutputLength) {
+      throw new ExpansionError(
+        'MAX_OUTPUT_LENGTH',
+        `Variable expansion exceeded ${this.maxOutputLength} characters${
+          variable ? ` for "${variable}"` : ''
+        }`,
+        variable
+      )
+    }
+    return nextLength
+  }
+
+  private recordExpansionWork(length: number, variable?: string): void {
+    const nextLength = this.expansionWorkLength + length
+    if (nextLength > this.maxExpansionWorkLength) {
+      throw new ExpansionError(
+        'MAX_EXPANSION_WORK_LENGTH',
+        `Variable expansion exceeded ${this.maxExpansionWorkLength} intermediate characters${
+          variable ? ` for "${variable}"` : ''
+        }`,
+        variable
+      )
+    }
+    this.expansionWorkLength = nextLength
+  }
+
+  private readMemo(id: string): string | undefined {
+    const m = this.memo
+    if (m === undefined) return undefined
+    const value = m.get(id)
+    if (value !== undefined && id !== this.lastMemoId) {
+      m.delete(id)
+      m.set(id, value)
+      this.lastMemoId = id
+    }
+    return value
+  }
+
+  private memoize(id: string, value: string): void {
+    if (value.length > this.maxTotalOutputLength) return
+    const m = (this.memo ??= new Map<string, string>())
+
+    while (
+      m.size > 0 &&
+      this.memoizedLength + value.length > this.maxTotalOutputLength
+    ) {
+      const oldest = m.entries().next().value as
+        | [string, string]
+        | undefined
+      if (!oldest) break
+      m.delete(oldest[0])
+      if (oldest[0] === this.lastMemoId) this.lastMemoId = undefined
+      this.memoizedLength -= oldest[1].length
+    }
+
+    m.set(id, value)
+    this.lastMemoId = id
+    this.memoizedLength += value.length
+  }
+
+  private unescapeReference(value: string, variable?: string): string {
+    this.recordExpansionWork(value.length, variable)
+    return unescapeDollars(value)
+  }
+
+  resolveNode(
+    id: string,
+    label: string,
+    rawValue: string,
+    depth: number
+  ): string {
+    const cached = this.readMemo(id)
+    if (cached !== undefined) return cached
+
+    const ids = (this.activeIds ??= new Set<string>())
+    const stack = (this.activeStack ??= [])
+
+    if (ids.has(id)) {
+      const cycleStart = stack.findIndex((entry) => entry.id === id)
+      const cycle = [...stack.slice(cycleStart).map((entry) => entry.label), label]
+      throw new ExpansionError(
+        'CYCLE',
+        `Variable expansion found a cycle: ${cycle.join(' -> ')}`,
+        label
+      )
+    }
+
+    if (depth > this.maxDepth) {
+      throw new ExpansionError(
+        'MAX_DEPTH',
+        `Variable expansion exceeded a depth of ${this.maxDepth} for "${label}"`,
+        label
+      )
+    }
+
+    ids.add(id)
+    stack.push({ id, label })
+    try {
+      const value = this.expandTemplate(rawValue, depth, label)
+      this.memoize(id, value)
+      return value
+    } finally {
+      stack.pop()
+      ids.delete(id)
+    }
+  }
+
+  private resolveReference(
+    name: string,
+    defaultValue: string | undefined,
+    original: string,
+    depth: number,
+    owner?: string
+  ): string {
+    let value: string | undefined
+
+    if (Object.hasOwn(this.lookupParsed, name)) {
+      const rawValue = this.lookupParsed[name]!
+      value = this.recursive
+        ? this.resolveNode(`parsed:${name}`, name, rawValue, depth + 1)
+        : this.unescapeReference(rawValue, name)
+    } else if (Object.hasOwn(this.processEnv, name)) {
+      const rawValue = this.processEnv[name]
+      if (rawValue !== undefined) {
+        value = this.recursive
+          ? this.resolveNode(`process:${name}`, name, rawValue, depth + 1)
+          : this.unescapeReference(rawValue, name)
+      }
+    }
+
+    if ((value === undefined || value === '') && defaultValue !== undefined) {
+      return this.recursive
+        ? this.resolveNode(
+            `default:${owner ?? ''}:${name}:${depth}:${defaultValue}`,
+            `${name} default`,
+            defaultValue,
+            depth + 1
+          )
+        : this.unescapeReference(defaultValue, `${name} default`)
+    }
+
+    return value === undefined ? original : value
+  }
+
+  private expandTemplate(value: string, depth: number, owner?: string): string {
+    if (depth > this.maxDepth) {
+      throw new ExpansionError(
+        'MAX_DEPTH',
+        `Variable expansion exceeded a depth of ${this.maxDepth}${
+          owner ? ` for "${owner}"` : ''
+        }`,
+        owner
+      )
+    }
+
+    let dollar = value.indexOf('$')
+    if (dollar === -1) {
+      this.checkOutputLength(value.length, owner)
+      return value
+    }
+
+    this.recordExpansionWork(value.length, owner)
+
+    let output = ''
+    let length = 0
+    let cursor = 0
+    let index = 0
+
+    while (dollar !== -1) {
+      if (dollar > index && value.charCodeAt(dollar - 1) === 92) {
+        const prefixLen = dollar - 1 - cursor
+        if (prefixLen > 0) {
+          length = this.checkOutputLength(length + prefixLen, owner)
+          output += value.slice(cursor, dollar - 1)
+        }
+        length = this.checkOutputLength(length + 1, owner)
+        output += '$'
+        index = dollar + 1
+        cursor = index
+        dollar = value.indexOf('$', index)
+        continue
+      }
+
+      const token = readExpansionToken(value, dollar)
+      if (!token) {
+        index = dollar + 1
+        dollar = value.indexOf('$', index)
+        continue
+      }
+
+      const prefixLen = dollar - cursor
+      if (prefixLen > 0) {
+        length = this.checkOutputLength(length + prefixLen, owner)
+        output += value.slice(cursor, dollar)
+      }
+
+      const original = value.slice(dollar, token.end)
+      const replacement = this.resolveReference(
+        token.name,
+        token.defaultValue,
+        original,
+        depth,
+        owner
+      )
+      if (replacement.length > 0) {
+        length = this.checkOutputLength(length + replacement.length, owner)
+        output += replacement
+      }
+
+      index = token.end
+      cursor = index
+      dollar = value.indexOf('$', index)
+    }
+
+    const tailLen = value.length - cursor
+    if (tailLen > 0) {
+      length = this.checkOutputLength(length + tailLen, owner)
+      output += cursor === 0 ? value : value.slice(cursor)
+    }
+
+    this.recordExpansionWork(length, owner)
+    return output
+  }
+}
+
 /**
  * Expand variable references in parsed environment variables.
  *
@@ -40,74 +300,94 @@ export class ExpansionError extends Error {
  */
 export function expand(
   parsed: Record<string, string>,
-  options: ExpandOptions = {}
+  options: ExpandOptions = EMPTY_EXPAND_OPTIONS
 ): Record<string, string> {
   if (Object.hasOwn(parsed, '__proto__')) {
     throw new TypeError('Environment keys cannot use "__proto__"')
   }
 
-  const processEnv = options.processEnv ?? process.env
-  const lookupParsed = options.parsed ?? parsed
-  const recursive = options.recursive ?? true
-  const maxDepth = positiveInteger(
-    options.maxDepth,
-    DEFAULT_MAX_DEPTH,
-    'maxDepth',
-    MAX_ALLOWED_DEPTH
-  )
-  const maxOutputLength = positiveInteger(
-    options.maxOutputLength,
-    DEFAULT_MAX_OUTPUT_LENGTH,
-    'maxOutputLength'
-  )
-  const maxTotalOutputLength = positiveInteger(
-    options.maxTotalOutputLength,
-    DEFAULT_MAX_TOTAL_OUTPUT_LENGTH,
-    'maxTotalOutputLength'
-  )
-  const maxExpansionWorkLength = positiveInteger(
-    options.maxExpansionWorkLength,
-    DEFAULT_MAX_EXPANSION_WORK_LENGTH,
-    'maxExpansionWorkLength'
-  )
-  const expanded: Record<string, string> = {}
-  const memo = new Map<string, string>()
-  const activeIds = new Set<string>()
-  const activeStack: Array<{ id: string; label: string }> = []
-  let totalOutputLength = 0
-  let expansionWorkLength = 0
-  let memoizedLength = 0
+  // Read and validate options sequentially to preserve getter evaluation order
+  // while avoiding a `{}` allocation when options are omitted.
+  let processEnv: NodeJS.ProcessEnv
+  let lookupParsed: Record<string, string>
+  let recursive: boolean
+  let maxDepth: number
+  let maxOutputLength: number
+  let maxTotalOutputLength: number
+  let maxExpansionWorkLength: number
 
-  const appendWithLimit = (
-    chunks: string[],
-    currentLength: number,
-    value: string,
-    variable?: string
-  ): number => {
-    const nextLength = currentLength + value.length
-    if (nextLength > maxOutputLength) {
-      throw new ExpansionError(
-        'MAX_OUTPUT_LENGTH',
-        `Variable expansion exceeded ${maxOutputLength} characters${
-          variable ? ` for "${variable}"` : ''
-        }`,
-        variable
-      )
-    }
-    if (value.length > 0) chunks.push(value)
-    return nextLength
+  if (options === EMPTY_EXPAND_OPTIONS) {
+    processEnv = process.env
+    lookupParsed = parsed
+    recursive = true
+    maxDepth = DEFAULT_MAX_DEPTH
+    maxOutputLength = DEFAULT_MAX_OUTPUT_LENGTH
+    maxTotalOutputLength = DEFAULT_MAX_TOTAL_OUTPUT_LENGTH
+    maxExpansionWorkLength = DEFAULT_MAX_EXPANSION_WORK_LENGTH
+  } else {
+    processEnv = options.processEnv ?? process.env
+    lookupParsed = options.parsed ?? parsed
+    recursive = options.recursive ?? true
+    maxDepth = positiveInteger(
+      options.maxDepth,
+      DEFAULT_MAX_DEPTH,
+      'maxDepth',
+      MAX_ALLOWED_DEPTH
+    )
+    maxOutputLength = positiveInteger(
+      options.maxOutputLength,
+      DEFAULT_MAX_OUTPUT_LENGTH,
+      'maxOutputLength'
+    )
+    maxTotalOutputLength = positiveInteger(
+      options.maxTotalOutputLength,
+      DEFAULT_MAX_TOTAL_OUTPUT_LENGTH,
+      'maxTotalOutputLength'
+    )
+    maxExpansionWorkLength = positiveInteger(
+      options.maxExpansionWorkLength,
+      DEFAULT_MAX_EXPANSION_WORK_LENGTH,
+      'maxExpansionWorkLength'
+    )
   }
 
-  const storeResult = (key: string, value: string): void => {
-    if (value.length > maxOutputLength) {
+  const entries = Object.entries(parsed)
+  const expanded: Record<string, string> = {}
+  let totalOutputLength = 0
+  let engine: ExpansionEngine | undefined
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!
+    const key = entry[0]
+    const value = entry[1]
+
+    let result: string
+    if (value.indexOf('$') === -1) {
+      result = value
+    } else {
+      engine ??= new ExpansionEngine(
+        lookupParsed,
+        processEnv,
+        recursive,
+        maxDepth,
+        maxOutputLength,
+        maxTotalOutputLength,
+        maxExpansionWorkLength
+      )
+      result =
+        recursive && Object.hasOwn(lookupParsed, key) && lookupParsed[key] === value
+          ? engine.resolveNode(`parsed:${key}`, key, value, 0)
+          : engine.resolveNode(`output:${key}`, key, value, 0)
+    }
+
+    if (result.length > maxOutputLength) {
       throw new ExpansionError(
         'MAX_OUTPUT_LENGTH',
         `Variable expansion exceeded ${maxOutputLength} characters for "${key}"`,
         key
       )
     }
-
-    const nextTotal = totalOutputLength + value.length
+    const nextTotal = totalOutputLength + result.length
     if (nextTotal > maxTotalOutputLength) {
       throw new ExpansionError(
         'MAX_TOTAL_OUTPUT_LENGTH',
@@ -115,215 +395,8 @@ export function expand(
         key
       )
     }
-
     totalOutputLength = nextTotal
-    setOwn(expanded, key, value)
-  }
-
-  const recordExpansionWork = (length: number, variable?: string): void => {
-    const nextLength = expansionWorkLength + length
-    if (nextLength > maxExpansionWorkLength) {
-      throw new ExpansionError(
-        'MAX_EXPANSION_WORK_LENGTH',
-        `Variable expansion exceeded ${maxExpansionWorkLength} intermediate characters${
-          variable ? ` for "${variable}"` : ''
-        }`,
-        variable
-      )
-    }
-    expansionWorkLength = nextLength
-  }
-
-  const readMemo = (id: string): string | undefined => {
-    const value = memo.get(id)
-    if (value !== undefined) {
-      memo.delete(id)
-      memo.set(id, value)
-    }
-    return value
-  }
-
-  const memoize = (id: string, value: string): void => {
-    if (value.length > maxTotalOutputLength) return
-
-    while (
-      memo.size > 0 &&
-      memoizedLength + value.length > maxTotalOutputLength
-    ) {
-      const oldest = memo.entries().next().value as
-        | [string, string]
-        | undefined
-      if (!oldest) break
-      memo.delete(oldest[0])
-      memoizedLength -= oldest[1].length
-    }
-
-    memo.set(id, value)
-    memoizedLength += value.length
-  }
-
-  const unescapeReference = (value: string, variable?: string): string => {
-    recordExpansionWork(value.length, variable)
-    return unescapeDollars(value)
-  }
-
-  const resolveNode = (
-    id: string,
-    label: string,
-    rawValue: string,
-    depth: number
-  ): string => {
-    const cached = readMemo(id)
-    if (cached !== undefined) return cached
-
-    if (activeIds.has(id)) {
-      const cycleStart = activeStack.findIndex((entry) => entry.id === id)
-      const cycle = [...activeStack.slice(cycleStart).map((entry) => entry.label), label]
-      throw new ExpansionError(
-        'CYCLE',
-        `Variable expansion found a cycle: ${cycle.join(' -> ')}`,
-        label
-      )
-    }
-
-    if (depth > maxDepth) {
-      throw new ExpansionError(
-        'MAX_DEPTH',
-        `Variable expansion exceeded a depth of ${maxDepth} for "${label}"`,
-        label
-      )
-    }
-
-    activeIds.add(id)
-    activeStack.push({ id, label })
-    try {
-      const value = expandTemplate(rawValue, depth, label)
-      memoize(id, value)
-      return value
-    } finally {
-      activeStack.pop()
-      activeIds.delete(id)
-    }
-  }
-
-  const resolveReference = (
-    name: string,
-    defaultValue: string | undefined,
-    original: string,
-    depth: number,
-    owner?: string
-  ): string => {
-    let value: string | undefined
-
-    if (Object.hasOwn(lookupParsed, name)) {
-      const rawValue = lookupParsed[name]!
-      value = recursive
-        ? resolveNode(`parsed:${name}`, name, rawValue, depth + 1)
-        : unescapeReference(rawValue, name)
-    } else if (Object.hasOwn(processEnv, name)) {
-      const rawValue = processEnv[name]
-      if (rawValue !== undefined) {
-        value = recursive
-          ? resolveNode(`process:${name}`, name, rawValue, depth + 1)
-          : unescapeReference(rawValue, name)
-      }
-    }
-
-    if ((value === undefined || value === '') && defaultValue !== undefined) {
-      return recursive
-        ? resolveNode(
-            `default:${owner ?? ''}:${name}:${depth}:${defaultValue}`,
-            `${name} default`,
-            defaultValue,
-            depth + 1
-          )
-        : unescapeReference(defaultValue, `${name} default`)
-    }
-
-    return value === undefined ? original : value
-  }
-
-  function expandTemplate(value: string, depth: number, owner?: string): string {
-    if (depth > maxDepth) {
-      throw new ExpansionError(
-        'MAX_DEPTH',
-        `Variable expansion exceeded a depth of ${maxDepth}${
-          owner ? ` for "${owner}"` : ''
-        }`,
-        owner
-      )
-    }
-
-    if (!value.includes('$')) {
-      if (value.length > maxOutputLength) {
-        throw new ExpansionError(
-          'MAX_OUTPUT_LENGTH',
-          `Variable expansion exceeded ${maxOutputLength} characters${
-            owner ? ` for "${owner}"` : ''
-          }`,
-          owner
-        )
-      }
-      return value
-    }
-
-    recordExpansionWork(value.length, owner)
-
-    const chunks: string[] = []
-    let length = 0
-    let cursor = 0
-    let index = 0
-
-    while (index < value.length) {
-      if (value[index] === '\\' && value[index + 1] === '$') {
-        length = appendWithLimit(chunks, length, value.slice(cursor, index), owner)
-        length = appendWithLimit(chunks, length, '$', owner)
-        index += 2
-        cursor = index
-        continue
-      }
-
-      if (value[index] !== '$') {
-        index++
-        continue
-      }
-
-      const token = readExpansionToken(value, index)
-      if (!token) {
-        index++
-        continue
-      }
-
-      length = appendWithLimit(chunks, length, value.slice(cursor, index), owner)
-      const original = value.slice(index, token.end)
-      const replacement = resolveReference(
-        token.name,
-        token.defaultValue,
-        original,
-        depth,
-        owner
-      )
-      length = appendWithLimit(chunks, length, replacement, owner)
-      index = token.end
-      cursor = index
-    }
-
-    length = appendWithLimit(chunks, length, value.slice(cursor), owner)
-    recordExpansionWork(length, owner)
-    return chunks.join('')
-  }
-
-  for (const [key, value] of Object.entries(parsed)) {
-    if (!value.includes('$')) {
-      storeResult(key, value)
-      continue
-    }
-
-    const result =
-      recursive && Object.hasOwn(lookupParsed, key) && lookupParsed[key] === value
-        ? resolveNode(`parsed:${key}`, key, value, 0)
-        : resolveNode(`output:${key}`, key, value, 0)
-    storeResult(key, result)
+    expanded[key] = result
   }
 
   return expanded
@@ -346,19 +419,28 @@ function positiveInteger(
 }
 
 function unescapeDollars(value: string): string {
-  return value.replace(/\\\$/g, '$')
+  return value.includes('\\$') ? value.replace(/\\\$/g, '$') : value
 }
 
 function readExpansionToken(
   value: string,
   start: number
 ): ExpansionToken | undefined {
-  const next = value[start + 1]
-  if (next === '{') return readBracedToken(value, start)
-  if (!next || !/[A-Z_]/.test(next)) return undefined
+  const len = value.length
+  if (start + 1 >= len) return undefined
+  const next = value.charCodeAt(start + 1)
+  if (next === 123) return readBracedToken(value, start) // '{'
+  if (!((next >= 65 && next <= 90) || next === 95)) return undefined // [A-Z_]
 
   let end = start + 2
-  while (end < value.length && /[A-Z0-9_]/.test(value[end]!)) end++
+  while (end < len) {
+    const c = value.charCodeAt(end)
+    if ((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95) {
+      end++
+      continue
+    }
+    break
+  }
   return { end, name: value.slice(start + 1, end) }
 }
 
@@ -366,14 +448,15 @@ function readBracedToken(
   value: string,
   start: number
 ): ExpansionToken | undefined {
+  const len = value.length
   const nameStart = start + 2
   let index = nameStart
 
-  while (index < value.length) {
-    const character = value[index]!
-    if (character === '$') return undefined
+  while (index < len) {
+    const code = value.charCodeAt(index)
+    if (code === 36) return undefined // '$'
 
-    if (character === '}') {
+    if (code === 125) { // '}'
       if (index === nameStart) return undefined
       return {
         end: index + 1,
@@ -381,22 +464,22 @@ function readBracedToken(
       }
     }
 
-    if (character === ':') {
-      if (index === nameStart || value[index + 1] !== '-') return undefined
+    if (code === 58) { // ':'
+      if (index === nameStart || value.charCodeAt(index + 1) !== 45) return undefined // '-'
       const defaultStart = index + 2
       index = defaultStart
 
-      while (index < value.length) {
-        const defaultCharacter = value[index]!
-        if (defaultCharacter === '\\') {
-          if (index + 1 >= value.length) return undefined
+      while (index < len) {
+        const dc = value.charCodeAt(index)
+        if (dc === 92) { // '\\'
+          if (index + 1 >= len) return undefined
           index += 2
           continue
         }
-        if (defaultCharacter === '$' && value[index + 1] === '{') {
+        if (dc === 36 && value.charCodeAt(index + 1) === 123) { // '${'
           return undefined
         }
-        if (defaultCharacter === '}') {
+        if (dc === 125) { // '}'
           return {
             end: index + 1,
             name: value.slice(nameStart, defaultStart - 2).trim(),

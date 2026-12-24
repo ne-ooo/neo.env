@@ -404,6 +404,57 @@ describe('validator', () => {
       expect(second.valid).toBe(true)
       expect(pattern.lastIndex).toBe(1)
     })
+
+    it('should preserve native RegExp semantics for sticky patterns and custom overrides', () => {
+      const sticky = /ok/y
+      sticky.lastIndex = 1
+      expect(validate({ TOKEN: 'ok' }, { TOKEN: { pattern: sticky } }).valid).toBe(true)
+      expect(sticky.lastIndex).toBe(1)
+
+      const ownTest = /^ok$/
+      ownTest.test = () => false
+      expect(validate({ TOKEN: 'ok' }, { TOKEN: { pattern: ownTest } }).valid).toBe(true)
+
+      const ownExec = /^ok$/
+      ownExec.exec = () => null
+      expect(validate({ TOKEN: 'ok' }, { TOKEN: { pattern: ownExec } }).valid).toBe(true)
+
+      class CustomRegExp extends RegExp {
+        override get source() {
+          return '^override$'
+        }
+      }
+      expect(
+        validate({ TOKEN: 'override' }, { TOKEN: { pattern: new CustomRegExp('^orig$') } }).valid
+      ).toBe(true)
+
+      const shadowedGlobal = /a/g
+      Object.defineProperty(shadowedGlobal, 'global', { value: false })
+      shadowedGlobal.lastIndex = 1
+      expect(validate({ A: 'a' }, { A: { pattern: shadowedGlobal } }).valid).toBe(true)
+      expect(shadowedGlobal.lastIndex).toBe(1)
+
+      const proxiedRegex = new Proxy(/^ok$/, {
+        get(target, prop) {
+          return prop === 'source' ? '^override$' : Reflect.get(target, prop, target)
+        },
+      })
+      expect(validate({ A: 'override' }, { A: { pattern: proxiedRegex } }).valid).toBe(true)
+
+      const mutatingSchema: Schema = {
+        A: {
+          transform: (v) => {
+            delete mutatingSchema.B
+            return v
+          },
+        },
+        B: { required: true },
+      }
+      expect(validate({ A: 'ok' }, mutatingSchema).valid).toBe(false)
+
+      expect(() => validate({ A: '1' }, undefined as unknown as Schema)).toThrow(TypeError)
+      expect(() => validate({ A: '1' }, null as unknown as Schema)).toThrow(TypeError)
+    })
   })
 
   describe('prototype-like field names', () => {

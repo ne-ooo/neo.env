@@ -506,6 +506,116 @@ describe('expander', () => {
         'Environment keys cannot use "__proto__"'
       )
     })
+
+    it('should ignore symbol keys without invoking symbol getters and handle escaped dollar adjacencies', () => {
+      const sym = Symbol('ignored')
+      const parsed: Record<string, string> = { A: 'ok', B: '\\$$A', C: '\\\\$A', D: '$\\$A' }
+      Object.defineProperty(parsed, sym, {
+        enumerable: true,
+        get() {
+          throw new Error('symbol getter should not be called')
+        },
+      })
+
+      const result = expand(parsed, { processEnv: {} })
+      expect(result).toEqual({
+        A: 'ok',
+        B: '$ok',
+        C: '\\$A',
+        D: '$$A',
+      })
+      expect(Object.getOwnPropertySymbols(result)).toEqual([])
+    })
+
+    it('should ignore inherited Object.prototype options when options are omitted', () => {
+      const originalRecursive = Object.getOwnPropertyDescriptor(Object.prototype, 'recursive')
+      Object.defineProperty(Object.prototype, 'recursive', { configurable: true, value: false })
+      try {
+        expect(expand({ A: 'ok', B: '$A', C: '$B' })).toEqual({
+          A: 'ok',
+          B: 'ok',
+          C: 'ok',
+        })
+      } finally {
+        if (originalRecursive === undefined) {
+          delete (Object.prototype as { recursive?: unknown }).recursive
+        } else {
+          Object.defineProperty(Object.prototype, 'recursive', originalRecursive)
+        }
+      }
+    })
+
+    it('should enumerate Proxy keys once, preserve option getter order, and scale past 1,020 keys', () => {
+      let ownKeyCalls = 0
+      const proxied = new Proxy(
+        { A: 'a', B: 'b' },
+        {
+          ownKeys() {
+            return ++ownKeyCalls === 1 ? ['A'] : ['B']
+          },
+        }
+      )
+      expect(expand(proxied, { processEnv: {} })).toEqual({ A: 'a' })
+      expect(ownKeyCalls).toBe(1)
+
+      expect(() =>
+        expand(
+          { A: 'a' },
+          {
+            maxDepth: 0,
+            get maxOutputLength() {
+              throw new Error('later getter should not run')
+            },
+          }
+        )
+      ).toThrow('maxDepth must be a positive integer')
+
+      const largeStatic = Object.fromEntries(
+        Array.from({ length: 1_100 }, (_, i) => [`K_${i}`, i === 1_099 ? '$K_0' : `v_${i}`])
+      )
+      const expandedLarge = expand(largeStatic, { processEnv: {} })
+      expect(expandedLarge.K_0).toBe('v_0')
+      expect(expandedLarge.K_1099).toBe('v_0')
+
+      // Getter hiding a subsequent enumerable key above 1,020 keys matches Object.entries
+      const hidingInput: Record<string, string> = {
+        get FIRST() {
+          Object.defineProperty(this, 'SECOND', { enumerable: false })
+          return '1'
+        },
+        SECOND: '$SECOND',
+      }
+      for (let i = 0; i < 1_019; i++) hidingInput[`PAD_${i}`] = ''
+      expect(Object.keys(expand(hidingInput, { processEnv: {} }))).toHaveLength(1_020)
+
+      // Empty key preserves ` for ""` on static MAX_OUTPUT_LENGTH and matches baseline on dynamic errors
+      expect(() => expand({ '': 'ab' }, { processEnv: {}, maxOutputLength: 1 })).toThrow(
+        /^Variable expansion exceeded 1 characters for ""$/
+      )
+      expect(() => expand({ '': '$X' }, { processEnv: {}, maxOutputLength: 1 })).toThrow(
+        /^Variable expansion exceeded 1 characters$/
+      )
+      expect(() => expand({ '': '$X' }, { processEnv: {}, maxExpansionWorkLength: 1 })).toThrow(
+        /^Variable expansion exceeded 1 intermediate characters$/
+      )
+
+      // Preserve inherited Object.prototype setter semantics ([[Set]]) and function arity
+      expect(expand.length).toBe(1)
+      const setterCalls: unknown[] = []
+      Object.defineProperty(Object.prototype, 'NEO_ENV_SETTER_TEST', {
+        configurable: true,
+        set(v: unknown) {
+          setterCalls.push(v)
+        },
+      })
+      try {
+        const out = expand({ NEO_ENV_SETTER_TEST: 'v' }, { processEnv: {} })
+        expect(setterCalls).toEqual(['v'])
+        expect(Object.hasOwn(out, 'NEO_ENV_SETTER_TEST')).toBe(false)
+      } finally {
+        delete (Object.prototype as { NEO_ENV_SETTER_TEST?: unknown }).NEO_ENV_SETTER_TEST
+      }
+    })
   })
 
   describe('real-world examples', () => {

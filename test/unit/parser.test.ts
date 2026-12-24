@@ -167,5 +167,70 @@ describe('parser', () => {
         message: 'Additional parse errors were omitted after 100 errors',
       })
     })
+
+    it('matches dotenv and regex semantics for export, quotes, whitespace, and U+2028/U+2029', () => {
+      const trickyCases = [
+        'export=1\nexport = 2\nexport: 3\nexport : 4\nexport export=5',
+        'A="a" "b"\nB="a"b\nC="unclosed#comment\nD="foo\\"\nE="foo\\""',
+        'A="line1\nline2" extra\nB="line1\nline2" # com\nC=#com\nD=  \nE: ',
+        'A=\u00A0val\u00A0\n\uFEFFB=\u2000ok\u3000#tail',
+        'DIR="C:\\Program Files\\C#\\"\nA="a#b\\" # c\nB=\'x\nfoo\\\'\nC=2',
+      ]
+      for (const content of trickyCases) {
+        expect(parse(content)).toEqual(dotenv.parse(content))
+      }
+      expect(parse('F="')).toEqual({ F: '' })
+      expect(parse('B="#"\0')).toEqual({ B: '' })
+      expect(parseDetailed('A="x#\0\\"')).toEqual({
+        parsed: {},
+        errors: [
+          {
+            code: 'INVALID_ENTRY',
+            line: 1,
+            message: 'Environment values cannot contain NUL characters',
+          },
+        ],
+      })
+      expect(parseDetailed("A='x\nfoo\\'\nB=2")).toEqual({
+        parsed: { A: 'x\nfoo\\', B: '2' },
+        errors: [],
+      })
+
+      // Exercise U+2028 / U+2029 regex fallback across parse and parseDetailed
+      expect(parse('A=1\u2028B=2')).toEqual({ A: '1\u2028B=2' })
+      expect(parse('A="1"\u2028B="x\\ny"\u2029__proto__=bad')).toEqual({
+        A: '1',
+        B: 'x\ny',
+      })
+      const detailedSep = parseDetailed(
+        '# comment\u2028A=1\nINVALID\n__proto__=bad\nBAD="x\0y"\nOK="a\nb" # tail\u2029TAIL_BAD'
+      )
+      expect(detailedSep.parsed).toEqual({ A: '1', OK: 'a\nb' })
+      expect(detailedSep.errors.map((e) => e.message)).toEqual([
+        'Invalid environment entry',
+        'Environment keys cannot use "__proto__"',
+        'Environment values cannot contain NUL characters',
+        'Invalid environment entry',
+      ])
+
+      // Verify reentrancy of the U+2028 fallback under an inherited setter
+      let nestedResult: Record<string, string> | undefined
+      Object.defineProperty(Object.prototype, 'R_HOOK_REENTRANT', {
+        configurable: true,
+        set() {
+          if (nestedResult === undefined) {
+            nestedResult = parse('N="1"\u2028M="2"')
+          }
+        },
+      })
+      try {
+        const reentrant = parseDetailed('BAD\nR_HOOK_REENTRANT=ok\n\u2028A=x')
+        expect(nestedResult).toEqual({ N: '1', M: '2' })
+        expect(reentrant.errors).toHaveLength(1)
+        expect(reentrant.parsed.A).toBe('x')
+      } finally {
+        delete (Object.prototype as { R_HOOK_REENTRANT?: unknown }).R_HOOK_REENTRANT
+      }
+    })
   })
 })

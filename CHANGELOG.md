@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Performance
+
+- Replaced the per-call regex parser with a single-pass character-code scanner using a monotonic `#` cursor, exact escaped-quote backtracking, single upfront NUL and `U+2028`/`U+2029` checks (with a per-call regex fallback for `U+2028`/`U+2029`), and inline line tracking (1.83x–2.80x faster than baseline `145e2ad` across parser benchmarks, 1.95x–2.74x faster than `dotenv@17.4.2`, and 1.83x faster on 10,000-entry `parseDetailed`).
+- Optimized `expand()` with a lazily instantiated `ExpansionEngine` (avoiding per-call closure, `Map`, and `Set` allocations when no `$` references are present), indexed `Object.entries` iteration with inlined output-length bounds, `indexOf('$')` scanning, charCode token parsing, MRU memo hit skipping, and a shared frozen default options sentinel (ignoring inherited `Object.prototype` properties when `options` is omitted; 1.11x–1.74x faster across expansion benchmarks, including 1.12x–1.13x on 100- and 1,000-entry `parse()` records).
+- Optimized `validate()` and `loader.ts` by hoisting `EMAIL_PATTERN`, fast-pathing lowercase boolean literals, and replacing `Object.entries` loops over freshly created records in `loader.ts`.
+
 ### Added
 
 - Added a 16 MiB default limit for the combined expansion output.

@@ -465,15 +465,15 @@ if (validation.valid) {
 
 ## Performance
 
-Five local benchmark trials produced these median results:
+Alternating local benchmark runs (`baseline` → `current` → `baseline` → `current` on Apple M5 Pro, Node.js v24.22.1) produced these mean results:
 
-- **Three entries**: 2.55 million operations per second
-- **100 entries**: 98,978 operations per second
-- **Example production file**: 548,383 operations per second
-- **Expansion only**: 544,641 operations per second
+- **Three entries**: 5.70 million operations per second (2.74x vs `dotenv@17.4.2`)
+- **100 entries**: 163,099 operations per second (2.58x vs `dotenv@17.4.2`)
+- **Example production file**: 942,062 operations per second (2.38x vs `dotenv@17.4.2`)
+- **Expansion only**: 1.45 million operations per second
 
 These values apply only to the recorded hardware and Node.js version. See
-[BENCHMARKS.md](./BENCHMARKS.md) for the ranges and method.
+[BENCHMARKS.md](./BENCHMARKS.md) for full tables, error margins, and method.
 
 Run the benchmark suite:
 
@@ -483,8 +483,8 @@ lpm run bench
 
 ### Bundle size
 
-- **ESM**: 20,273 bytes
-- **CommonJS**: 22,201 bytes
+- **ESM**: 31,687 bytes (7,031 bytes gzip)
+- **CommonJS**: 33,615 bytes (7,699 bytes gzip)
 - **Types**: 5,577 bytes per format
 
 ## Examples
